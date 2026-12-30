@@ -106,8 +106,8 @@ class RaftCluster(Simulation):
     def converged(self):
         """All running servers have the same log and have applied all of it."""
         nodes = [self.nodes[i] for i in self.up if i in self.ids]
-        logs = {tuple(n.log) for n in nodes}
-        return len(logs) == 1 and all(n.last_applied == len(n.log) for n in nodes)
+        return (all(n.log == nodes[0].log for n in nodes)  # entries hold dicts: compare, don't hash
+                and all(n.last_applied == len(n.log) for n in nodes))
 
     # -------------------------------------------------------------- checks
     def step(self):

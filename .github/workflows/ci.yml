@@ -10,3 +10,5 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements-dev.txt
       - run: python -m pytest -q
+      - name: Chaos run
+        run: python scripts/chaos.py 300

@@ -1,63 +1,100 @@
 # RaftKV
 
-A fault-tolerant key-value store built on the Raft consensus algorithm, in Python.
+A fault-tolerant key-value store built on the Raft consensus algorithm, in Python. It's tested with deterministic simulation: 10,000 randomized fault-injection runs with zero safety violations.
 
-Several servers keep identical copies of the data. They elect a leader, the leader replicates every write to the others, and a write counts as committed once a majority has stored it. The cluster keeps working as long as a majority of servers is up, so a 5-server cluster survives any 2 crashing.
+Several servers keep identical copies of the data. They elect a leader, the leader replicates every write to the others, and a write counts as committed once a majority has stored it. A cluster of 5 keeps working with any 2 servers down.
 
-## Leader election
+## Results
 
-Every server starts as a follower. If it hears nothing from a leader before its **election timeout** (random, 150-300 ms), it becomes a candidate: it starts a new term, votes for itself and asks the others for votes. A server gives at most one vote per term, and only to a candidate whose log is at least as up to date as its own. A candidate with votes from a majority becomes leader and sends heartbeats every 50 ms to stop new elections. Any server that sees a higher term steps down to follower.
+**Chaos testing.** `python scripts/chaos.py 10000`: 5 servers, 3 clients, 10% message loss, random delays, random partitions, crashes, and restarts that keep only what was on disk. Safety is checked after every simulated millisecond.
 
-The randomness matters: `test_equal_timeouts_cause_split_votes` shows that with identical timeouts every server stands at once, the vote splits, and no leader is ever elected.
-
-## Log replication
-
-A client command goes to the leader, which appends it to its log and sends it to every follower in `AppendEntries`. Each message also carries the index and term of the entry just before the new ones. A follower accepts only if it holds that exact entry, which keeps every log a copy of the leader's (the **log matching** property). If the check fails, the follower replies with a hint: the first index of the conflicting term. The leader backs up a whole term at a time instead of one entry per round trip.
-
-An entry is **committed** once it is stored on a majority, and then every server applies it to its state machine in log order. One subtle rule (paper section 5.4.2, Figure 8): a leader only counts replicas for entries from its own term. An older entry can sit on a majority and still be overwritten later. So a new leader first commits a no-op in its own term, which commits everything before it. `test_leader_does_not_count_replicas_of_old_term_entries` covers this case.
-
-## Key-value store and exactly-once requests
-
-`raft/kv.py` puts a key-value store (`get`, `put`, `append`, `delete`) on top of the replicated log. A client sends a request to any server. Followers reply with the leader's id, and the leader proposes the request and replies once it is applied. Reads also go through the log, so they are linearizable: a read sees every write that finished before it started.
-
-**Why retries need deduplication.** If a reply is lost, the client cannot tell whether its request ran, so it sends it again. Every client numbers its requests, and the store keeps each client's last request number and result. A repeat returns the saved result instead of running twice.
-
-| Same workload (3 clients appending, 15% message loss, servers stopping) | Runs with duplicated appends |
+| | |
 |---|---|
-| Deduplication off | 40 of 40 (246 extra appends) |
-| Deduplication on | 0 of 40, despite 2,566 client retries |
+| Runs | 10,000, **0 failures** |
+| Simulated time | 13.6 hours |
+| Elections (total terms) | 127,017 |
+| Committed log entries | 682,424 |
+| Messages | 15.4 million (3.1 million deliberately lost) |
+| Faults injected | 39,858 partitions, 40,377 crashes, 60,040 restarts, 21,073 resumes |
+| Client retries | 902,171, none applied twice |
 
-## Persistence and crash recovery
+**Failover time vs election timeout.** `python scripts/bench_failover.py 1000`: crash the leader of a healthy 5-server cluster, then measure the time until a new leader exists.
 
-Raft requires three things on disk before a server answers any message: its current term, who it voted for in that term, and its log. Everything else (commit index, key-value data, client sessions) is rebuilt after a restart by replaying the log.
+| Election timeout | Median | p99 | Split votes |
+|---|---|---|---|
+| 150 ms, fixed | never elects a leader | | |
+| 150-160 ms | 310 ms | 1,241 ms | 50.6% |
+| 150-200 ms | 174 ms | 492 ms | 12.5% |
+| **150-300 ms** (the paper's choice) | **189 ms** | **428 ms** | **3.9%** |
+| 150-450 ms | 212 ms | 495 ms | 2.4% |
 
-`raft/storage.py` has two backends with the same interface. `MemoryStorage` outlives the server object and stands in for a disk in the simulator. `FileStorage` writes real files:
-- `meta.json` (term and vote) is replaced atomically: write a temp file, `fsync`, then `os.replace`. A crash leaves the old or the new version, never half of each.
-- `log.jsonl` is append-only, one entry per line. A crash during an append can leave a partial last line, which is dropped on load. That entry was never acknowledged, because replies only go out after the write.
+If timeouts are too similar, servers become candidates together and split the vote. If they're too spread out, a crash leaves the cluster waiting longer.
 
-**What happens without it.** `test_without_persistence_raft_is_unsafe` restarts servers with a blank disk. In 15 of 150 random runs a server that had forgotten its log helped elect a leader that was missing a committed entry. The safety checker catches it. With persistence the same 150 runs have no violations.
+**Exactly-once requests.** The same chaos workload with the store's duplicate detection switched off ended with duplicated appends in 40 of 40 runs (246 extra). With it on: 0 duplicates across 2,566 retries.
 
-## Running a real cluster
+**Why Raft needs persistence.** Restarting servers with a blank disk led to a leader that was missing a committed entry in 15 of 150 runs. The safety checker caught every one. With persistence: 0 of 150.
 
-The same `KVServer` logic the simulator tests runs as real processes. `raft/server.py` connects it to TCP with asyncio: a 10 ms timer feeds real elapsed time to `tick()`, incoming lines go to `receive()`, and the outbox is sent to peers or back to clients. Messages are newline-delimited JSON (`raft/wire.py`). If a peer is unreachable, its messages are dropped, which Raft already tolerates. Real timers are coarser than simulated ones, so real servers use a 300-600 ms election timeout and a 100 ms heartbeat.
+**Real processes.** `python scripts/demo.py` starts 3 servers on localhost, kills the leader and restarts it. In 5 runs on a Windows laptop, a new leader took over in a median of 1,765 ms (range 622 to 2,357 ms), measured from the client. In a full run, no data was lost and the restarted server caught up from its files.
 
-**Live demo** (starts 3 processes, kills the leader, restarts it):
+## Design
+
+```
+         client (retries, follows leader hint)
+              │ ClientRequest {client, seq, op}
+              ▼
+   ┌─────────────────────┐   AppendEntries / RequestVote   ┌──────────────┐
+   │ KVServer (leader)   │ ───────────────────────────────►│ KVServer     │
+   │  RaftNode  ── log ──┼──► commit on majority ──► apply │ (followers)  │
+   │  KVStore + sessions │ ◄───────────────────────────────│              │
+   └─────────────────────┘          replies                └──────────────┘
+              │                                                   │
+          storage: term, vote, log (fsync'd before any reply)  storage
+```
+
+The Raft logic (`raft/node.py`) is a **deterministic state machine**. It has no threads, no sockets and no clock. It's driven by `tick(ms)` and `receive(msg)`, and it puts outgoing messages in an outbox. That one design choice lets the same code run in two places:
+- **Simulator** (`raft/sim.py`, `raft/cluster.py`): fake clock in 1 ms steps, fake network with random delays, reordering, loss and partitions, crashes and restarts. One seed controls all randomness, so any failure replays exactly.
+- **Real servers** (`raft/server.py`): asyncio TCP, newline-delimited JSON, real time.
+
+## How it works
+
+**Leader election.** Every server starts as a follower. If it hears nothing from a leader within its random election timeout, it becomes a candidate: it starts a new term, votes for itself and asks for votes. A server votes once per term, and only for a candidate whose log is at least as up to date as its own (the election restriction). A majority makes a leader, which sends heartbeats every 50 ms. Any server that sees a higher term steps down.
+
+**Log replication.** The leader appends each command to its log and sends it in `AppendEntries` with the index and term of the preceding entry. A follower accepts only if it holds that exact entry, so all logs stay copies of the leader's. On a mismatch, the follower returns the first index of the conflicting term, and the leader skips back a whole term at a time. An entry commits once it is on a majority. A leader only counts replicas for entries from its own term (paper section 5.4.2). So a new leader commits a no-op first, which also commits everything before it.
+
+**Key-value store.** `get`, `put`, `append` and `delete` go through the log, so reads are linearizable. Each client numbers its requests. The store remembers each client's last request number and result, so a retried request returns the saved result instead of running twice.
+
+**Persistence.** Term, vote and log are written to storage before any reply leaves the server. `meta.json` is replaced atomically (temp file, `fsync`, `os.replace`), and `log.jsonl` is append-only, so a torn final line from a crash is dropped on load. Everything else is rebuilt after a restart by replaying the log.
+
+## Testing
+
+54 pytest tests, run by GitHub Actions on every push, plus a short chaos run in CI.
+
+Safety properties checked by the simulated cluster after every step (Raft paper, Figure 3):
+- **Election safety:** at most one leader per term
+- **State machine safety:** no two servers apply different commands at one index
+- **Leader completeness:** every new leader holds every committed entry
+- **Log matching:** checked at the end of runs
+
+The tests cover:
+- the network simulator
+- elections, including split votes with equal timeouts, minority partitions and stale leaders stepping down
+- replication, including catch-up, overwriting an isolated leader's uncommitted entries, duplicate messages and the Figure 8 commit rule
+- the key-value store: exactly-once under loss, and linearizable reads checked against a model
+- persistence: file format, torn writes, and restarts with and without a disk
+- real TCP servers, with the leader crashing and coming back
+- the chaos and failover experiments at smaller scale
+
+## Run it
 
 ```bash
-python scripts/demo.py
+pip install -r requirements-dev.txt
+python -m pytest -q
+python scripts/demo.py               # live failover demo with 3 real processes
+python scripts/chaos.py 1000         # random fault-injection runs
+python scripts/bench_failover.py     # failover time vs election timeout
 ```
 
-Example run (Linux VM):
-
-```
-3. Killing the leader (server 1)...
-   server 0 took over in 405 ms (term 3)
-   get key7 -> value7   (no data lost)
-4. Restarting server 1 from its files on disk...
-    server 1: follower  term 3  log  24  keys 21
-```
-
-**By hand**, in three terminals:
+A cluster by hand, in three terminals:
 
 ```bash
 python -m raft.server --id 0 --cluster 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002
@@ -73,48 +110,34 @@ python -m raft.client --cluster 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 get
 python -m raft.client --cluster 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 status
 ```
 
-Stop the leader's terminal with Ctrl+C and run `status` again to watch a new leader take over. Data lives in `data/node<id>/`.
+Stop the leader with Ctrl+C and run `status` again. Real servers use a 300-600 ms election timeout and a 100 ms heartbeat, because real timers and Python pauses are coarser than the simulator. Data lives in `data/node<id>/`.
 
-## How it is tested
+## Limitations and next steps
 
-The Raft logic is a deterministic state machine: it never reads the real clock or uses threads. A simulator drives it with a fake clock (1 ms steps) and a fake network that can delay, reorder and drop messages, partition the cluster and crash servers. All randomness comes from one seed, so any failure can be replayed exactly.
-
-After every simulated millisecond the cluster checks Raft's safety properties. - **Election safety:** at most one leader per term
-- **State machine safety:** no two servers apply different commands at the same log index
-- **Leader completeness:** every new leader's log contains every committed entry
-- **Log matching** (checked at the end of each test): logs that agree on an entry's term agree on everything before it
-
-`test_replication_safety_under_random_failures` runs 150 random scenarios with 5% message loss, random delays, random partitions and servers stopping and resuming, with commands submitted throughout. At the end the network heals and every server must converge to the same log.
-
-## Roadmap
-
-- [x] Message types and simulated network (delays, drops, partitions, crashes)
-- [x] Leader election
-- [x] Log replication
-- [x] Key-value store with exactly-once client requests
-- [x] Persistence and crash recovery
-- [x] Real servers over TCP, command-line client and live demo
-- [ ] Chaos testing and failover benchmarks
-
-## Run the tests
-
-```bash
-pip install -r requirements-dev.txt
-python -m pytest -q
-```
+- **No log compaction:** the log grows forever, and a restart replays all of it. Snapshots plus `InstallSnapshot` would fix both.
+- **Fixed membership:** adding or removing servers needs joint consensus or single-server changes.
+- **Reads go through the log:** this is simple and linearizable, but costs a replication round. ReadIndex or leader leases would make reads cheaper.
+- **No pre-vote:** a server rejoining after a partition bumps the term and disrupts a healthy leader.
+- **Python and JSON:** fine for showing correctness, slow for throughput.
 
 ## Layout
 
 ```
-raft/messages.py   RequestVote, AppendEntries and their replies
-raft/sim.py        simulated clock, network and cluster
-raft/node.py       one Raft server as a deterministic state machine
-raft/cluster.py    simulated Raft cluster with safety checks after every step
-raft/kv.py         key-value store, server and retrying client
-raft/storage.py    in-memory and file-backed durable storage
-raft/wire.py       JSON encoding of messages
-raft/server.py     real TCP server (asyncio)
-raft/client.py     client library and command line
-scripts/demo.py    live demo: kill the leader, watch failover
-tests/             pytest tests
+raft/messages.py    RequestVote, AppendEntries, client messages
+raft/node.py        one Raft server as a deterministic state machine
+raft/storage.py     durable state: in-memory (simulator) and files
+raft/kv.py          key-value store, server and retrying client
+raft/sim.py         simulated clock and network
+raft/cluster.py     simulated cluster with safety checks after every step
+raft/chaos.py       fault-injection scenarios and failover measurement
+raft/wire.py        JSON encoding for TCP
+raft/server.py      real asyncio TCP server
+raft/client.py      client library and command line
+scripts/            demo, chaos campaign, failover benchmark
+tests/              54 pytest tests
 ```
+
+## References
+
+- Diego Ongaro and John Ousterhout, *In Search of an Understandable Consensus Algorithm*, USENIX ATC 2014
+- Diego Ongaro, *Consensus: Bridging Theory and Practice* (PhD dissertation, 2014), section 6.3 on client sessions
