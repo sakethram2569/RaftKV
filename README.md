@@ -37,6 +37,44 @@ Raft requires three things on disk before a server answers any message: its curr
 
 **What happens without it.** `test_without_persistence_raft_is_unsafe` restarts servers with a blank disk. In 15 of 150 random runs a server that had forgotten its log helped elect a leader that was missing a committed entry. The safety checker catches it. With persistence the same 150 runs have no violations.
 
+## Running a real cluster
+
+The same `KVServer` logic the simulator tests runs as real processes. `raft/server.py` connects it to TCP with asyncio: a 10 ms timer feeds real elapsed time to `tick()`, incoming lines go to `receive()`, and the outbox is sent to peers or back to clients. Messages are newline-delimited JSON (`raft/wire.py`). If a peer is unreachable, its messages are dropped, which Raft already tolerates. Real timers are coarser than simulated ones, so real servers use a 300-600 ms election timeout and a 100 ms heartbeat.
+
+**Live demo** (starts 3 processes, kills the leader, restarts it):
+
+```bash
+python scripts/demo.py
+```
+
+Example run (Linux VM):
+
+```
+3. Killing the leader (server 1)...
+   server 0 took over in 405 ms (term 3)
+   get key7 -> value7   (no data lost)
+4. Restarting server 1 from its files on disk...
+    server 1: follower  term 3  log  24  keys 21
+```
+
+**By hand**, in three terminals:
+
+```bash
+python -m raft.server --id 0 --cluster 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002
+python -m raft.server --id 1 --cluster 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002
+python -m raft.server --id 2 --cluster 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002
+```
+
+Then from a fourth:
+
+```bash
+python -m raft.client --cluster 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 put city Kharagpur
+python -m raft.client --cluster 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 get city
+python -m raft.client --cluster 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 status
+```
+
+Stop the leader's terminal with Ctrl+C and run `status` again to watch a new leader take over. Data lives in `data/node<id>/`.
+
 ## How it is tested
 
 The Raft logic is a deterministic state machine: it never reads the real clock or uses threads. A simulator drives it with a fake clock (1 ms steps) and a fake network that can delay, reorder and drop messages, partition the cluster and crash servers. All randomness comes from one seed, so any failure can be replayed exactly.
@@ -55,7 +93,7 @@ After every simulated millisecond the cluster checks Raft's safety properties. -
 - [x] Log replication
 - [x] Key-value store with exactly-once client requests
 - [x] Persistence and crash recovery
-- [ ] Real servers over TCP, command-line client and live demo
+- [x] Real servers over TCP, command-line client and live demo
 - [ ] Chaos testing and failover benchmarks
 
 ## Run the tests
@@ -74,5 +112,9 @@ raft/node.py       one Raft server as a deterministic state machine
 raft/cluster.py    simulated Raft cluster with safety checks after every step
 raft/kv.py         key-value store, server and retrying client
 raft/storage.py    in-memory and file-backed durable storage
+raft/wire.py       JSON encoding of messages
+raft/server.py     real TCP server (asyncio)
+raft/client.py     client library and command line
+scripts/demo.py    live demo: kill the leader, watch failover
 tests/             pytest tests
 ```
