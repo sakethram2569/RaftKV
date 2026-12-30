@@ -18,7 +18,10 @@ FOLLOWER, CANDIDATE, LEADER = "follower", "candidate", "leader"
 
 
 class RaftNode:
-    def __init__(self, node_id, peers, rng=None, election_timeout=(150, 300), heartbeat_ms=50):
+    MAX_BATCH = 64  # most entries sent in one AppendEntries
+
+    def __init__(self, node_id, peers, rng=None, election_timeout=(150, 300), heartbeat_ms=50,
+                 apply_fn=None):
         self.id = node_id
         self.peers = [p for p in peers if p != node_id]  # the other servers
         self.rng = rng or random.Random(node_id)
@@ -31,6 +34,11 @@ class RaftNode:
         self.log = []  # list of (term, command); log index 1 is self.log[0]
 
         # Volatile state.
+        self.commit_index = 0   # highest entry known to be on a majority
+        self.last_applied = 0   # highest entry handed to the state machine
+        self.apply_fn = apply_fn  # called as apply_fn(index, command)
+        self.next_index = {}    # leader only: next entry to send to each peer
+        self.match_index = {}   # leader only: highest entry known on each peer
         self.state = FOLLOWER
         self.leader_id = None
         self.votes = set()
@@ -90,6 +98,12 @@ class RaftNode:
     def _become_leader(self):
         self.state = LEADER
         self.leader_id = self.id
+        self.next_index = {p: self._last_log_index() + 1 for p in self.peers}
+        self.match_index = {p: 0 for p in self.peers}
+        # A new leader cannot commit entries from earlier terms just by
+        # counting replicas (see _advance_commit). Appending a no-op in its
+        # own term and committing that commits everything before it too.
+        self.log.append((self.current_term, None))
         self._broadcast_append()  # announce leadership right away
 
     def _step_down(self, term):
@@ -125,27 +139,113 @@ class RaftNode:
         if len(self.votes) >= self._majority():
             self._become_leader()
 
-    # ---------------------------------------------------- heartbeats / log
+    # ---------------------------------------------------------- client API
+    def propose(self, command):
+        """Append a command to the log if we are leader. Returns its log
+        index, or None if not leader (the caller should try self.leader_id).
+        The command is only safe once committed, i.e. once commit_index
+        reaches the returned index."""
+        if self.state != LEADER:
+            return None
+        self.log.append((self.current_term, command))
+        self._broadcast_append()  # replicate now instead of waiting for a heartbeat
+        return self._last_log_index()
+
+    # ---------------------------------------------------- log replication
+    def _send_append(self, peer):
+        prev = self.next_index[peer] - 1
+        prev_term = self.log[prev - 1][0] if prev > 0 else 0
+        entries = self.log[prev: prev + self.MAX_BATCH]
+        self._send(AppendEntries(src=self.id, dst=peer, term=self.current_term,
+                                 prev_index=prev, prev_term=prev_term,
+                                 entries=list(entries), leader_commit=self.commit_index))
+
     def _broadcast_append(self):
         self.next_heartbeat = self.clock + self.heartbeat_ms
         for p in self.peers:
-            self._send(AppendEntries(src=self.id, dst=p, term=self.current_term,
-                                     prev_index=0, prev_term=0, entries=[], leader_commit=0))
+            self._send_append(p)  # carries new entries, or is an empty heartbeat
+
+    def _reply_append(self, to, success, match_index=0, conflict_index=0):
+        self._send(AppendReply(src=self.id, dst=to, term=self.current_term, success=success,
+                               match_index=match_index, conflict_index=conflict_index))
 
     def _on_append_entries(self, msg):
         if msg.term < self.current_term:  # a stale leader: tell it the new term
-            self._send(AppendReply(src=self.id, dst=msg.src, term=self.current_term,
-                                   success=False, match_index=0, conflict_index=0))
+            self._reply_append(msg.src, False)
             return
         # A valid leader exists for this term. A candidate gives up.
         self.state = FOLLOWER
         self.leader_id = msg.src
         self._reset_election_timer()
-        self._send(AppendReply(src=self.id, dst=msg.src, term=self.current_term,
-                               success=True, match_index=0, conflict_index=0))
+
+        # Consistency check: we must already hold the entry just before the
+        # new ones, with the same term. Otherwise tell the leader where to
+        # back up to, skipping a whole conflicting term at once instead of
+        # one entry per round trip.
+        if msg.prev_index > len(self.log):
+            self._reply_append(msg.src, False, conflict_index=len(self.log) + 1)
+            return
+        if msg.prev_index > 0 and self.log[msg.prev_index - 1][0] != msg.prev_term:
+            bad_term = self.log[msg.prev_index - 1][0]
+            first = msg.prev_index
+            while first > 1 and self.log[first - 2][0] == bad_term:
+                first -= 1
+            self._reply_append(msg.src, False, conflict_index=first)
+            return
+
+        # Append, deleting our entries only where they actually conflict. A
+        # delayed duplicate message must never cut off entries we already
+        # accepted from a later message.
+        for offset, entry in enumerate(msg.entries):
+            index = msg.prev_index + 1 + offset
+            if index <= len(self.log):
+                if self.log[index - 1][0] == entry[0]:
+                    continue  # already have it
+                del self.log[index - 1:]  # conflict: drop it and everything after
+            self.log.append(tuple(entry))
+
+        last_new = msg.prev_index + len(msg.entries)
+        if msg.leader_commit > self.commit_index:
+            self.commit_index = min(msg.leader_commit, last_new)
+            self._apply_committed()
+        self._reply_append(msg.src, True, match_index=last_new)
 
     def _on_append_reply(self, msg):
-        pass  # used for replication in the next phase
+        if self.state != LEADER or msg.term != self.current_term:
+            return  # a reply to an old term's message
+        p = msg.src
+        if msg.success:
+            # max(): replies can arrive out of order, never move backwards
+            self.match_index[p] = max(self.match_index[p], msg.match_index)
+            self.next_index[p] = self.match_index[p] + 1
+            self._advance_commit()
+            if self.next_index[p] <= self._last_log_index():
+                self._send_append(p)  # more to send: keep the pipeline going
+        else:
+            self.next_index[p] = max(1, min(self.next_index[p] - 1, msg.conflict_index))
+            self._send_append(p)  # retry from further back
+
+    def _advance_commit(self):
+        """Commit the highest entry stored on a majority, but ONLY if it is
+        from the current term (Raft paper, section 5.4.2, Figure 8). An entry
+        from an older term can be on a majority and still be overwritten by
+        a future leader, so counting replicas is not enough for those. Once a
+        current-term entry commits, all earlier entries commit with it."""
+        for n in range(self._last_log_index(), self.commit_index, -1):
+            if self.log[n - 1][0] != self.current_term:
+                break  # older terms are never counted directly
+            replicas = 1 + sum(1 for p in self.peers if self.match_index[p] >= n)
+            if replicas >= self._majority():
+                self.commit_index = n
+                self._apply_committed()
+                break
+
+    def _apply_committed(self):
+        while self.last_applied < self.commit_index:
+            self.last_applied += 1
+            command = self.log[self.last_applied - 1][1]
+            if command is not None and self.apply_fn:  # skip leader no-ops
+                self.apply_fn(self.last_applied, command)
 
     # ------------------------------------------------------------ dispatch
     def receive(self, msg):

@@ -10,17 +10,28 @@ Every server starts as a follower. If it hears nothing from a leader before its 
 
 The randomness matters: `test_equal_timeouts_cause_split_votes` shows that with identical timeouts every server stands at once, the vote splits, and no leader is ever elected.
 
+## Log replication
+
+A client command goes to the leader, which appends it to its log and sends it to every follower in `AppendEntries`. Each message also carries the index and term of the entry just before the new ones. A follower accepts only if it holds that exact entry, which keeps every log a copy of the leader's (the **log matching** property). If the check fails, the follower replies with a hint: the first index of the conflicting term. The leader backs up a whole term at a time instead of one entry per round trip.
+
+An entry is **committed** once it is stored on a majority, and then every server applies it to its state machine in log order. One subtle rule (paper section 5.4.2, Figure 8): a leader only counts replicas for entries from its own term. An older entry can sit on a majority and still be overwritten later. So a new leader first commits a no-op in its own term, which commits everything before it. `test_leader_does_not_count_replicas_of_old_term_entries` covers this case.
+
 ## How it is tested
 
 The Raft logic is a deterministic state machine: it never reads the real clock or uses threads. A simulator drives it with a fake clock (1 ms steps) and a fake network that can delay, reorder and drop messages, partition the cluster and crash servers. All randomness comes from one seed, so any failure can be replayed exactly.
 
-After every simulated millisecond the cluster checks Raft's safety properties. So far: **election safety**, at most one leader per term.
+After every simulated millisecond the cluster checks Raft's safety properties. - **Election safety:** at most one leader per term
+- **State machine safety:** no two servers apply different commands at the same log index
+- **Leader completeness:** every new leader's log contains every committed entry
+- **Log matching** (checked at the end of each test): logs that agree on an entry's term agree on everything before it
+
+`test_replication_safety_under_random_failures` runs 150 random scenarios with 5% message loss, random delays, random partitions and servers stopping and resuming, with commands submitted throughout. At the end the network heals and every server must converge to the same log.
 
 ## Roadmap
 
 - [x] Message types and simulated network (delays, drops, partitions, crashes)
 - [x] Leader election
-- [ ] Log replication
+- [x] Log replication
 - [ ] Key-value store with exactly-once client requests
 - [ ] Persistence and crash recovery
 - [ ] Real servers over TCP, command-line client and live demo
