@@ -13,6 +13,7 @@ This file follows the Raft paper (Ongaro and Ousterhout, 2014), Figure 2.
 import random
 
 from raft.messages import AppendEntries, AppendReply, RequestVote, VoteReply
+from raft.storage import MemoryStorage
 
 FOLLOWER, CANDIDATE, LEADER = "follower", "candidate", "leader"
 
@@ -21,17 +22,18 @@ class RaftNode:
     MAX_BATCH = 64  # most entries sent in one AppendEntries
 
     def __init__(self, node_id, peers, rng=None, election_timeout=(150, 300), heartbeat_ms=50,
-                 apply_fn=None):
+                 apply_fn=None, storage=None):
         self.id = node_id
         self.peers = [p for p in peers if p != node_id]  # the other servers
         self.rng = rng or random.Random(node_id)
         self.election_timeout = election_timeout
         self.heartbeat_ms = heartbeat_ms
 
-        # State the paper says must survive a crash (persisted in a later phase).
-        self.current_term = 0
-        self.voted_for = None
-        self.log = []  # list of (term, command); log index 1 is self.log[0]
+        # State that must survive a crash. It is loaded from storage, and
+        # every change is written there before any message goes out.
+        self.storage = storage if storage is not None else MemoryStorage()
+        self.current_term, self.voted_for, self.log = self.storage.load()
+        # self.log is a list of (term, command); log index 1 is self.log[0]
 
         # Volatile state.
         self.commit_index = 0   # highest entry known to be on a majority
@@ -71,6 +73,22 @@ class RaftNode:
     def _send(self, msg):
         self.outbox.append(msg)
 
+    # ----------------------------------------------------- durable updates
+    # The only places persistent state changes. Each writes to storage
+    # first, so by the time a reply leaves the outbox, the state behind it
+    # is already safe on disk.
+    def _set_term_vote(self, term, voted_for):
+        self.storage.save_meta(term, voted_for)
+        self.current_term, self.voted_for = term, voted_for
+
+    def _append_entries(self, entries):
+        self.storage.append(entries)
+        self.log.extend(entries)
+
+    def _truncate_log(self, keep):
+        self.storage.truncate(keep)
+        del self.log[keep:]
+
     # ----------------------------------------------------------- the clock
     def tick(self, ms):
         self.clock += ms
@@ -82,9 +100,8 @@ class RaftNode:
 
     # ------------------------------------------------------------ elections
     def _start_election(self):
-        self.current_term += 1
+        self._set_term_vote(self.current_term + 1, self.id)
         self.state = CANDIDATE
-        self.voted_for = self.id
         self.votes = {self.id}
         self.leader_id = None
         self._reset_election_timer()  # if this election splits, try again later
@@ -103,13 +120,12 @@ class RaftNode:
         # A new leader cannot commit entries from earlier terms just by
         # counting replicas (see _advance_commit). Appending a no-op in its
         # own term and committing that commits everything before it too.
-        self.log.append((self.current_term, None))
+        self._append_entries([(self.current_term, None)])
         self._broadcast_append()  # announce leadership right away
 
     def _step_down(self, term):
         """Seen a higher term: we are out of date, become a follower."""
-        self.current_term = term
-        self.voted_for = None
+        self._set_term_vote(term, None)
         self.state = FOLLOWER
         self.votes = set()
 
@@ -128,7 +144,7 @@ class RaftNode:
             and self._candidate_log_ok(msg)
         )
         if granted:
-            self.voted_for = msg.src
+            self._set_term_vote(self.current_term, msg.src)
             self._reset_election_timer()  # don't compete with a viable candidate
         self._send(VoteReply(src=self.id, dst=msg.src, term=self.current_term, granted=granted))
 
@@ -147,7 +163,7 @@ class RaftNode:
         reaches the returned index."""
         if self.state != LEADER:
             return None
-        self.log.append((self.current_term, command))
+        self._append_entries([(self.current_term, command)])
         self._broadcast_append()  # replicate now instead of waiting for a heartbeat
         return self._last_log_index()
 
@@ -196,13 +212,17 @@ class RaftNode:
         # Append, deleting our entries only where they actually conflict. A
         # delayed duplicate message must never cut off entries we already
         # accepted from a later message.
+        new = []
         for offset, entry in enumerate(msg.entries):
             index = msg.prev_index + 1 + offset
             if index <= len(self.log):
                 if self.log[index - 1][0] == entry[0]:
                     continue  # already have it
-                del self.log[index - 1:]  # conflict: drop it and everything after
-            self.log.append(tuple(entry))
+                self._truncate_log(index - 1)  # conflict: drop it and everything after
+            new = [tuple(e) for e in msg.entries[offset:]]
+            break
+        if new:
+            self._append_entries(new)
 
         last_new = msg.prev_index + len(msg.entries)
         if msg.leader_commit > self.commit_index:

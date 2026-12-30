@@ -27,6 +27,16 @@ An entry is **committed** once it is stored on a majority, and then every server
 | Deduplication off | 40 of 40 (246 extra appends) |
 | Deduplication on | 0 of 40, despite 2,566 client retries |
 
+## Persistence and crash recovery
+
+Raft requires three things on disk before a server answers any message: its current term, who it voted for in that term, and its log. Everything else (commit index, key-value data, client sessions) is rebuilt after a restart by replaying the log.
+
+`raft/storage.py` has two backends with the same interface. `MemoryStorage` outlives the server object and stands in for a disk in the simulator. `FileStorage` writes real files:
+- `meta.json` (term and vote) is replaced atomically: write a temp file, `fsync`, then `os.replace`. A crash leaves the old or the new version, never half of each.
+- `log.jsonl` is append-only, one entry per line. A crash during an append can leave a partial last line, which is dropped on load. That entry was never acknowledged, because replies only go out after the write.
+
+**What happens without it.** `test_without_persistence_raft_is_unsafe` restarts servers with a blank disk. In 15 of 150 random runs a server that had forgotten its log helped elect a leader that was missing a committed entry. The safety checker catches it. With persistence the same 150 runs have no violations.
+
 ## How it is tested
 
 The Raft logic is a deterministic state machine: it never reads the real clock or uses threads. A simulator drives it with a fake clock (1 ms steps) and a fake network that can delay, reorder and drop messages, partition the cluster and crash servers. All randomness comes from one seed, so any failure can be replayed exactly.
@@ -44,7 +54,7 @@ After every simulated millisecond the cluster checks Raft's safety properties. -
 - [x] Leader election
 - [x] Log replication
 - [x] Key-value store with exactly-once client requests
-- [ ] Persistence and crash recovery
+- [x] Persistence and crash recovery
 - [ ] Real servers over TCP, command-line client and live demo
 - [ ] Chaos testing and failover benchmarks
 
@@ -63,5 +73,6 @@ raft/sim.py        simulated clock, network and cluster
 raft/node.py       one Raft server as a deterministic state machine
 raft/cluster.py    simulated Raft cluster with safety checks after every step
 raft/kv.py         key-value store, server and retrying client
+raft/storage.py    in-memory and file-backed durable storage
 tests/             pytest tests
 ```

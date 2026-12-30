@@ -8,6 +8,7 @@ import random
 
 from raft.node import LEADER, RaftNode
 from raft.sim import Simulation
+from raft.storage import MemoryStorage
 
 
 class SafetyViolation(AssertionError):
@@ -15,12 +16,18 @@ class SafetyViolation(AssertionError):
 
 
 class RaftCluster(Simulation):
-    def __init__(self, n=3, seed=0, check=True, node_args=None, node_class=RaftNode, **net_args):
+    def __init__(self, n=3, seed=0, check=True, node_args=None, node_class=RaftNode,
+                 persist=True, storage_factory=None, **net_args):
         super().__init__(seed=seed, **net_args)
         self.seed = seed
         self.ids = list(range(n))
         self.node_args = node_args or {}
         self.node_class = node_class
+        # persist=False gives every restarted server a blank disk: used only
+        # to show that Raft is unsafe without durable state.
+        self.persist = persist
+        self.storage_factory = storage_factory or (lambda i: MemoryStorage())
+        self.storages = {i: self.storage_factory(i) for i in self.ids}
         self.check = check
         self.restarts = {i: 0 for i in self.ids}
         self.leader_of_term = {}  # term -> the one server that led it
@@ -34,7 +41,9 @@ class RaftCluster(Simulation):
         # Each server gets its own random stream, derived from the seed, so
         # runs are reproducible and restarts get fresh timeouts.
         rng = random.Random(f"{self.seed}-{i}-{self.restarts[i]}")
-        node = self.node_class(i, self.ids, rng=rng, **self.node_args)
+        if not self.persist:
+            self.storages[i] = MemoryStorage()
+        node = self.node_class(i, self.ids, rng=rng, storage=self.storages[i], **self.node_args)
         self.applied[i] = []
         inner = node.apply_fn  # e.g. the key-value store's apply
         node.apply_fn = lambda index, cmd, node=node: self._on_apply(node, index, cmd, inner)
@@ -52,6 +61,13 @@ class RaftCluster(Simulation):
         self.applied[node.id].append((index, command))
         if inner:
             inner(index, command)
+
+    def restart_node(self, i):
+        """A real crash and restart: the server object and everything in its
+        memory are gone. Only what it wrote to storage comes back."""
+        self.up.discard(i)
+        self.restarts[i] += 1
+        self.restart(self._new_node(i))
 
     def resume(self, i):
         """Bring a stopped server back with its memory intact, as if it had
