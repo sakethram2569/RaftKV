@@ -42,3 +42,16 @@ class AppendReply(Message):
     success: bool
     match_index: int     # on success: last index known to match the leader
     conflict_index: int  # on failure: where the leader should retry from
+
+
+@dataclass
+class ClientRequest(Message):
+    command: dict        # {"client", "seq", "op", "key", "value"}
+
+
+@dataclass
+class ClientReply(Message):
+    seq: int             # which request this answers
+    ok: bool
+    result: object = None
+    leader_hint: object = None  # where to retry if ok is False

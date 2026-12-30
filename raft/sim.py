@@ -41,6 +41,9 @@ class Network:
     def connected(self, a, b):
         if self.groups is None:
             return True
+        listed = set().union(*self.groups)
+        if a not in listed or b not in listed:
+            return True  # ids not in any group (e.g. clients) reach everyone
         return any(a in g and b in g for g in self.groups)
 
     def send(self, msg, now):
